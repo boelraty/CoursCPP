@@ -1,112 +1,124 @@
-/*---- ITK Includes ----*/
 #include <itkBinaryThresholdImageFilter.h>
 #include <itkConnectedComponentImageFilter.h>
 #include <itkGDCMImageIO.h>
+#include <itkGDCMSeriesFileNames.h>
 #include <itkImage.h>
-#include <itkImageFileReader.h>
-#include <itkImageFileWriter.h>
-#include <itkPNGImageIO.h>
+#include <itkImageSeriesReader.h>
 #include <itkRelabelComponentImageFilter.h>
-#include <itkRescaleIntensityImageFilter.h>
 
-#include <cmath>
-#include <cstdlib>
+#include <vtkActor.h>
+#include <vtkImageData.h>
+#include <vtkMarchingCubes.h>
+#include <vtkNew.h>
+#include <vtkPolyData.h>
+#include <vtkPolyDataMapper.h>
+#include <vtkRenderer.h>
+#include <vtkRenderWindow.h>
+#include <vtkRenderWindowInteractor.h>
+#include <vtkSTLWriter.h>
+
+#include <algorithm>
 #include <iostream>
 #include <limits>
-#include <string>
 
 int main()
 {
-	const std::string filename = "/home/vsimoes/Downloads/ImageDICOM";
+	// 1. Lire la premiere serie DICOM.
+	const char* directory = "/home/vsimoes/Data/ShoulderCases/Patient521/DICOM/Raw2";
+	auto filenames = itk::GDCMSeriesFileNames::New();
+	filenames->SetDirectory(directory);
 
-	try
+	using Volume = itk::Image<short, 3>;
+	auto reader = itk::ImageSeriesReader<Volume>::New();
+	reader->SetImageIO(itk::GDCMImageIO::New());
+	reader->SetFileNames(filenames->GetFileNames(filenames->GetSeriesUIDs().at(0)));
+	reader->Update();
+
+	// 2. Seuiller l'os et conserver les grandes regions connexes.
+	using Mask = itk::Image<unsigned char, 3>;
+	const short boneThreshold = 300;
+	auto threshold = itk::BinaryThresholdImageFilter<Volume, Mask>::New();
+	threshold->SetInput(reader->GetOutput());
+	threshold->SetLowerThreshold(boneThreshold);
+	threshold->SetUpperThreshold(std::numeric_limits<short>::max());
+	threshold->SetInsideValue(1);
+	threshold->SetOutsideValue(0);
+
+	using Labels = itk::Image<unsigned int, 3>;
+	auto components = itk::ConnectedComponentImageFilter<Mask, Labels>::New();
+	components->SetInput(threshold->GetOutput());
+
+	const unsigned long minimumRegionSize = 1000000;
+	auto largeRegions = itk::RelabelComponentImageFilter<Labels, Labels>::New();
+	largeRegions->SetInput(components->GetOutput());
+	largeRegions->SetMinimumObjectSize(minimumRegionSize);
+	largeRegions->Update();
+	std::cout << "Regions : " << largeRegions->GetNumberOfObjects() << '\n';
+
+	// 3. Copier le masque dans VTK, sans appliquer la direction DICOM.
+	auto* volume = largeRegions->GetOutput();
+	const auto size = volume->GetLargestPossibleRegion().GetSize();
+	const auto spacing = volume->GetSpacing();
+	const auto origin = volume->GetOrigin();
+	const int nx = static_cast<int>(size[0]);
+	const int ny = static_cast<int>(size[1]);
+	const int nz = static_cast<int>(size[2]);
+
+	// Une bordure de zeros permet de fermer la surface aux limites du volume.
+	vtkNew<vtkImageData> vtkVolume;
+	vtkVolume->SetExtent(-1, nx, -1, ny, -1, nz);
+	vtkVolume->SetSpacing(spacing[0], spacing[1], spacing[2]);
+	vtkVolume->SetOrigin(origin[0], origin[1], origin[2]);
+	vtkVolume->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
+	auto* buffer = static_cast<unsigned char*>(vtkVolume->GetScalarPointer(-1, -1, -1));
+	std::fill_n(buffer, vtkVolume->GetNumberOfPoints(), 0);
+
+	const auto* pixels = volume->GetBufferPointer();
+	for (int z = 0; z < nz; ++z)
 	{
-		// Read one 2D DICOM slice using GDCM. Signed short preserves negative
-		// intensities, which would be lost if the input were read as uchar.
-		using ImageType = itk::Image<short, 2>;
-		using ReaderType = itk::ImageFileReader<ImageType>;
-		auto reader = ReaderType::New();
-		reader->SetImageIO(itk::GDCMImageIO::New());
-		reader->SetFileName(filename);
-		reader->Update(); // Load the pixels and spacing before building the filters.
-
-		// The threshold output is an 8-bit mask, not the original intensities:
-		// selected pixels become 255 and all others become 0.
-		using BinaryImageType = itk::Image<unsigned char, 2>;
-		using ThresholdType = itk::BinaryThresholdImageFilter<ImageType, BinaryImageType>;
-		auto threshold = ThresholdType::New();
-		threshold->SetInput(reader->GetOutput());
-		// Bounds are inclusive: pixels >= 150 become white.
-		threshold->SetLowerThreshold(150);
-		threshold->SetUpperThreshold(std::numeric_limits<ImageType::PixelType>::max());
-		threshold->SetInsideValue(255);
-		threshold->SetOutsideValue(0);
-
-		// Use a wide label type so more than 255 objects can be identified.
-		using LabelImageType = itk::Image<unsigned int, 2>;
-		using ConnectedComponentType =
-			itk::ConnectedComponentImageFilter<BinaryImageType, LabelImageType>;
-		auto components = ConnectedComponentType::New();
-		// Each connected group of nonzero pixels receives a distinct label.
-		// Label 0 is background. Default 2D connectivity uses 4 neighbors,
-		// so pixels touching only at a corner belong to different objects.
-		components->SetInput(threshold->GetOutput());
-
-		using RelabelType = itk::RelabelComponentImageFilter<LabelImageType, LabelImageType>;
-		const double minimumArea = 50.0; // mm^2
-		// Spacing is in mm: one pixel covers spacing X * spacing Y mm^2.
-		const auto spacing = reader->GetOutput()->GetSpacing();
-		const double pixelArea = spacing[0] * spacing[1];
-		
-		// Relabel expects a pixel count rather than a physical area.
-		// Round up to keep only objects with an area >= minimumArea.
-		const double minimumPixels = std::ceil(minimumArea / pixelArea);
-		auto relabel = RelabelType::New();
-		relabel->SetInput(components->GetOutput());
-		// Small objects become background. By default, the remaining objects
-		// are sorted by decreasing size and numbered consecutively from 1.
-		relabel->SetMinimumObjectSize(
-			static_cast<RelabelType::ObjectSizeType>(minimumPixels));
-		relabel->Update(); // Execute labeling and filtering before querying sizes.
-
-		// In 2D, physical sizes are areas computed from the image spacing.
-		// Both vectors use the same order: index i describes label i + 1.
-		// The background and discarded objects are not included.
-		const auto& sizes = relabel->GetSizeOfObjectsInPhysicalUnits();
-		const auto& pixelSizes = relabel->GetSizeOfObjectsInPixels();
-		std::cout << "Number of objects: " << relabel->GetNumberOfObjects() << std::endl;
-		for (std::size_t i = 0; i < sizes.size(); ++i)
+		for (int y = 0; y < ny; ++y)
 		{
-			std::cout << "Object " << i + 1 << ": " << sizes[i] << " mm^2 - "
-			          << pixelSizes[i] << " pixels" << std::endl;
+			auto* row = static_cast<unsigned char*>(vtkVolume->GetScalarPointer(0, y, z));
+			for (int x = 0; x < nx; ++x)
+			{
+				row[x] = *pixels++ != 0;
+			}
 		}
-
-		// Rescale is for display only: an 8-bit PNG cannot preserve more
-		// than 255 distinct nonzero labels.
-		// It maps the label range to [0, 255], without changing object areas.
-		using RescaleType =
-			itk::RescaleIntensityImageFilter<LabelImageType, BinaryImageType>;
-		auto rescale = RescaleType::New();
-		rescale->SetInput(relabel->GetOutput());
-		rescale->SetOutputMinimum(0);
-		rescale->SetOutputMaximum(255);
-
-		const std::string outputFilename = "ImageDICOM-components.png";
-		// Save only the final visualization in the current working directory.
-		// PNG does not preserve the DICOM metadata or full patient geometry.
-		using WriterType = itk::ImageFileWriter<BinaryImageType>;
-		auto writer = WriterType::New();
-		writer->SetImageIO(itk::PNGImageIO::New());
-		writer->SetFileName(outputFilename);
-		writer->SetInput(rescale->GetOutput());
-		writer->Update(); // Execute rescaling, then write the PNG to disk.
-		std::cout << "Final image saved: " << outputFilename << std::endl;
-	}
-	catch (const itk::ExceptionObject& error)
-	{
-		std::cerr << "Image processing or PNG writing failed: " << error << std::endl;
-		return EXIT_FAILURE;
 	}
 
-	return EXIT_SUCCESS;
+	// 4. Extraire l'interface entre le fond (0) et l'os (1).
+	vtkNew<vtkMarchingCubes> surface;
+	surface->SetInputData(vtkVolume);
+	surface->SetValue(0, 0.5);
+	surface->Update();
+
+	// 5. Analyser, exporter et afficher le maillage.
+	auto* mesh = surface->GetOutput();
+	std::cout << "Points : " << mesh->GetNumberOfPoints()
+	          << "\nTriangles : " << mesh->GetNumberOfPolys() << std::endl;
+
+	const char* outputFilename = "Shoulder.stl";
+	vtkNew<vtkSTLWriter> writer;
+	writer->SetFileName(outputFilename);
+	writer->SetFileTypeToBinary();
+	writer->SetInputConnection(surface->GetOutputPort());
+	writer->Write();
+
+	vtkNew<vtkPolyDataMapper> mapper;
+	mapper->SetInputConnection(surface->GetOutputPort());
+	mapper->ScalarVisibilityOff();
+	vtkNew<vtkActor> actor;
+	actor->SetMapper(mapper);
+	vtkNew<vtkRenderer> renderer;
+	renderer->AddActor(actor);
+	renderer->SetBackground(0.1, 0.1, 0.2);
+	renderer->ResetCamera();
+	vtkNew<vtkRenderWindow> window;
+	window->AddRenderer(renderer);
+	window->SetSize(800, 600);
+	vtkNew<vtkRenderWindowInteractor> interactor;
+	interactor->SetRenderWindow(window);
+	window->Render();
+	interactor->Start();
+	return 0;
 }

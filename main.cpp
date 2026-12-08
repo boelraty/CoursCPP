@@ -1,140 +1,64 @@
-#include <itkBinaryThresholdImageFilter.h>
-#include <itkConnectedComponentImageFilter.h>
-#include <itkGDCMImageIO.h>
-#include <itkGDCMSeriesFileNames.h>
-#include <itkImage.h>
-#include <itkImageSeriesReader.h>
-#include <itkRelabelComponentImageFilter.h>
-
 #include <vtkActor.h>
-#include <vtkDecimatePro.h>
-#include <vtkImageData.h>
-#include <vtkMarchingCubes.h>
+#include <vtkInteractorStyleTrackballCamera.h>
 #include <vtkNew.h>
-#include <vtkPolyData.h>
 #include <vtkPolyDataMapper.h>
+#include <vtkProperty.h>
 #include <vtkRenderer.h>
 #include <vtkRenderWindow.h>
 #include <vtkRenderWindowInteractor.h>
-#include <vtkSTLWriter.h>
-#include <vtkSmoothPolyDataFilter.h>
-
-#include <algorithm>
-#include <iostream>
-#include <limits>
+#include <vtkSTLReader.h>
 
 int main()
 {
-	// 1. Lire la premiere serie DICOM.
-	const char* directory = "/home/vsimoes/Data/ShoulderCases/Patient521/DICOM/Raw2";
-	auto filenames = itk::GDCMSeriesFileNames::New();
-	filenames->SetDirectory(directory);
+	// 1. Sources : lire les deux maillages STL.
+	vtkNew<vtkSTLReader> scapulaSource;
+	scapulaSource->SetFileName("/home/vsimoes/Downloads/scapula.stl");
 
-	using Volume = itk::Image<short, 3>;
-	auto reader = itk::ImageSeriesReader<Volume>::New();
-	reader->SetImageIO(itk::GDCMImageIO::New());
-	reader->SetFileNames(filenames->GetFileNames(filenames->GetSeriesUIDs().at(0)));
-	reader->Update();
+	vtkNew<vtkSTLReader> humerusSource;
+	humerusSource->SetFileName("/home/vsimoes/Downloads/humerus.stl");
 
-	// 2. Seuiller l'os et conserver les grandes regions connexes.
-	using Mask = itk::Image<unsigned char, 3>;
-	const short boneThreshold = 300;
-	auto threshold = itk::BinaryThresholdImageFilter<Volume, Mask>::New();
-	threshold->SetInput(reader->GetOutput());
-	threshold->SetLowerThreshold(boneThreshold);
-	threshold->SetUpperThreshold(std::numeric_limits<short>::max());
-	threshold->SetInsideValue(1);
-	threshold->SetOutsideValue(0);
+	// 2. Mappers : connecter chaque source au pipeline de rendu.
+	vtkNew<vtkPolyDataMapper> scapulaMapper;
+	scapulaMapper->SetInputConnection(scapulaSource->GetOutputPort());
+	scapulaMapper->ScalarVisibilityOff();
 
-	using Labels = itk::Image<unsigned int, 3>;
-	auto components = itk::ConnectedComponentImageFilter<Mask, Labels>::New();
-	components->SetInput(threshold->GetOutput());
+	vtkNew<vtkPolyDataMapper> humerusMapper;
+	humerusMapper->SetInputConnection(humerusSource->GetOutputPort());
+	humerusMapper->ScalarVisibilityOff();
 
-	const unsigned long minimumRegionSize = 1000000;
-	auto largeRegions = itk::RelabelComponentImageFilter<Labels, Labels>::New();
-	largeRegions->SetInput(components->GetOutput());
-	largeRegions->SetMinimumObjectSize(minimumRegionSize);
-	largeRegions->Update();
-	std::cout << "Regions : " << largeRegions->GetNumberOfObjects() << '\n';
+	// 3. Acteurs : couleur ivoire proche de l'os et opacite (1 = opaque).
+	double boneColor[3] = {0.94, 0.90, 0.78};
+	double opacity = 1.0;
 
-	// 3. Copier le masque dans VTK, sans appliquer la direction DICOM.
-	auto* volume = largeRegions->GetOutput();
-	const auto size = volume->GetLargestPossibleRegion().GetSize();
-	const auto spacing = volume->GetSpacing();
-	const auto origin = volume->GetOrigin();
-	const int nx = static_cast<int>(size[0]);
-	const int ny = static_cast<int>(size[1]);
-	const int nz = static_cast<int>(size[2]);
+	vtkNew<vtkActor> scapulaActor;
+	scapulaActor->SetMapper(scapulaMapper);
+	scapulaActor->GetProperty()->SetColor(1, 0, 0);
+	scapulaActor->GetProperty()->SetOpacity(opacity);
 
-	// Une bordure de zeros permet de fermer la surface aux limites du volume.
-	vtkNew<vtkImageData> vtkVolume;
-	vtkVolume->SetExtent(-1, nx, -1, ny, -1, nz);
-	vtkVolume->SetSpacing(spacing[0], spacing[1], spacing[2]);
-	vtkVolume->SetOrigin(origin[0], origin[1], origin[2]);
-	vtkVolume->AllocateScalars(VTK_UNSIGNED_CHAR, 1);
-	auto* buffer = static_cast<unsigned char*>(vtkVolume->GetScalarPointer(-1, -1, -1));
-	std::fill_n(buffer, vtkVolume->GetNumberOfPoints(), 0);
+	vtkNew<vtkActor> humerusActor;
+	humerusActor->SetMapper(humerusMapper);
+	humerusActor->GetProperty()->SetColor(boneColor);
+	humerusActor->GetProperty()->SetOpacity(opacity);
 
-	const auto* pixels = volume->GetBufferPointer();
-	for (int z = 0; z < nz; ++z)
-	{
-		for (int y = 0; y < ny; ++y)
-		{
-			auto* row = static_cast<unsigned char*>(vtkVolume->GetScalarPointer(0, y, z));
-			for (int x = 0; x < nx; ++x)
-			{
-				row[x] = *pixels++ != 0;
-			}
-		}
-	}
-
-	// 4. Extraire l'interface entre le fond (0) et l'os (1).
-	vtkNew<vtkMarchingCubes> surface;
-	surface->SetInputData(vtkVolume);
-	surface->SetValue(0, 0.5);
-	surface->Update();
-	
-	auto* mesh = surface->GetOutput();
-	std::cout << "Points : " << mesh->GetNumberOfPoints()
-	          << "\nTriangles : " << mesh->GetNumberOfPolys() << std::endl;
-
-	// 5. Reduire de 50 % les triangles, puis lisser en 10 iterations.
-	vtkNew<vtkDecimatePro> decimate;
-	decimate->SetInputConnection(surface->GetOutputPort());
-	decimate->SetTargetReduction(0.8);
-	decimate->Update();
-
-	// vtkNew<vtkSmoothPolyDataFilter> smooth;
-	// smooth->SetInputConnection(decimate->GetOutputPort());
-	// smooth->SetNumberOfIterations(10);
-	// smooth->Update();
-
-	// 6. Analyser, exporter et afficher le maillage final.
-	auto* mesh2 = decimate->GetOutput();
-	std::cout << "Points : " << mesh2->GetNumberOfPoints()
-	          << "\nTriangles : " << mesh2->GetNumberOfPolys() << std::endl;
-
-	const char* outputFilename = "Shoulder.stl";
-	vtkNew<vtkSTLWriter> writer;
-	writer->SetFileName(outputFilename);
-	writer->SetFileTypeToBinary();
-	writer->SetInputConnection(decimate->GetOutputPort());
-	writer->Write();
-
-	vtkNew<vtkPolyDataMapper> mapper;
-	mapper->SetInputConnection(decimate->GetOutputPort());
-	mapper->ScalarVisibilityOff();
-	vtkNew<vtkActor> actor;
-	actor->SetMapper(mapper);
+	// 4. Renderer : reunir les acteurs dans une scene et cadrer les deux os.
 	vtkNew<vtkRenderer> renderer;
-	renderer->AddActor(actor);
+	renderer->AddActor(scapulaActor);
+	renderer->AddActor(humerusActor);
 	renderer->SetBackground(0.1, 0.1, 0.2);
 	renderer->ResetCamera();
+
+	// 5. RenderWindow : afficher la scene dans une fenetre.
 	vtkNew<vtkRenderWindow> window;
 	window->AddRenderer(renderer);
-	window->SetSize(800, 600);
+	window->SetWindowName("Scapula et humerus");
+	window->SetSize(1000, 800);
+
+	// 6. Interactor : manipuler la camera avec la souris.
 	vtkNew<vtkRenderWindowInteractor> interactor;
 	interactor->SetRenderWindow(window);
+	vtkNew<vtkInteractorStyleTrackballCamera> style;
+	interactor->SetInteractorStyle(style);
+
 	window->Render();
 	interactor->Start();
 	return 0;

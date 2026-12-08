@@ -7,6 +7,7 @@
 #include <itkRelabelComponentImageFilter.h>
 
 #include <vtkActor.h>
+#include <vtkDecimatePro.h>
 #include <vtkImageData.h>
 #include <vtkMarchingCubes.h>
 #include <vtkNew.h>
@@ -16,6 +17,7 @@
 #include <vtkRenderWindow.h>
 #include <vtkRenderWindowInteractor.h>
 #include <vtkSTLWriter.h>
+#include <vtkSmoothPolyDataFilter.h>
 
 #include <algorithm>
 #include <iostream>
@@ -91,21 +93,36 @@ int main()
 	surface->SetInputData(vtkVolume);
 	surface->SetValue(0, 0.5);
 	surface->Update();
-
-	// 5. Analyser, exporter et afficher le maillage.
+	
 	auto* mesh = surface->GetOutput();
 	std::cout << "Points : " << mesh->GetNumberOfPoints()
 	          << "\nTriangles : " << mesh->GetNumberOfPolys() << std::endl;
+
+	// 5. Reduire de 50 % les triangles, puis lisser en 10 iterations.
+	vtkNew<vtkDecimatePro> decimate;
+	decimate->SetInputConnection(surface->GetOutputPort());
+	decimate->SetTargetReduction(0.8);
+	decimate->Update();
+
+	// vtkNew<vtkSmoothPolyDataFilter> smooth;
+	// smooth->SetInputConnection(decimate->GetOutputPort());
+	// smooth->SetNumberOfIterations(10);
+	// smooth->Update();
+
+	// 6. Analyser, exporter et afficher le maillage final.
+	auto* mesh2 = decimate->GetOutput();
+	std::cout << "Points : " << mesh2->GetNumberOfPoints()
+	          << "\nTriangles : " << mesh2->GetNumberOfPolys() << std::endl;
 
 	const char* outputFilename = "Shoulder.stl";
 	vtkNew<vtkSTLWriter> writer;
 	writer->SetFileName(outputFilename);
 	writer->SetFileTypeToBinary();
-	writer->SetInputConnection(surface->GetOutputPort());
+	writer->SetInputConnection(decimate->GetOutputPort());
 	writer->Write();
 
 	vtkNew<vtkPolyDataMapper> mapper;
-	mapper->SetInputConnection(surface->GetOutputPort());
+	mapper->SetInputConnection(decimate->GetOutputPort());
 	mapper->ScalarVisibilityOff();
 	vtkNew<vtkActor> actor;
 	actor->SetMapper(mapper);
